@@ -84,15 +84,87 @@ def get_random_sfx(sfx_type):
         return None
     return get_random_file_from_dir(sfx_dir)
 
+_TEMPLATE_CATEGORIES = ("intros", "hombre", "mujer", "sin_presentador")
+
+_TEMPLATE_ALIASES = {
+    "intros": "intros",
+    "intro": "intros",
+    "hombre": "hombre",
+    "male": "hombre",
+    "man": "hombre",
+    "mujer": "mujer",
+    "female": "mujer",
+    "woman": "mujer",
+    "sin_presentador": "sin_presentador",
+    "sinpresentador": "sin_presentador",
+    "grafico": "sin_presentador",
+    "graficos": "sin_presentador",
+    "none": "sin_presentador",
+}
+
+_TEMPLATE_FALLBACKS = {
+    "intros": ("intros",),
+    "hombre": ("hombre", "mujer", "sin_presentador"),
+    "mujer": ("mujer", "hombre", "sin_presentador"),
+    "sin_presentador": ("sin_presentador", "hombre", "mujer"),
+}
+
+
+def normalize_template_category(template_type, default="sin_presentador"):
+    """
+    Traduce el nombre de categoría recibido a una carpeta real de templates.
+    Acepta variantes como 'mujer_1', 'hombre_2' (nombres de voz), 'Hombre',
+    'mujer_layout_01.mp4' o 'sin presentador'.
+    Si no se reconoce, devuelve `default`.
+    """
+    if not isinstance(template_type, str):
+        return default
+    key = template_type.strip().lower().replace("-", "_").replace(" ", "_")
+    if key.endswith(".mp4"):
+        key = key[:-4]
+    if key in _TEMPLATE_ALIASES:
+        return _TEMPLATE_ALIASES[key]
+    for name in ("layout", ""):
+        # 'mujer_layout_01' -> 'mujer'; 'hombre_2' -> 'hombre'
+        parts = [p for p in key.split("_") if p and p != name]
+        while parts and parts[-1].isdigit():
+            parts.pop()
+        candidate = "_".join(parts)
+        if candidate in _TEMPLATE_ALIASES:
+            return _TEMPLATE_ALIASES[candidate]
+    return default
+
+
 def get_random_template(template_type):
     """
     Busca un video base según el tipo ('intros', 'hombre', 'mujer', 'sin_presentador').
     Devuelve la ruta absoluta.
+
+    Tolera nombres equivalentes ('mujer_1', 'Hombre', ...) y, si la carpeta pedida
+    no tiene plantillas, usa otra categoría con plantillas para no perder la escena.
     """
-    template_dir = _child_directory(TEMPLATES_DIR, template_type)
-    if not template_dir:
-        return None
-    return get_random_file_from_dir(template_dir)
+    if template_type in _TEMPLATE_CATEGORIES:
+        category = template_type
+    else:
+        category = normalize_template_category(template_type)
+        if category != template_type:
+            logger.warning(
+                f"  [MediaManager] Categoría de plantilla '{str(template_type)[:40]}' "
+                f"interpretada como '{category}'."
+            )
+
+    for candidate in _TEMPLATE_FALLBACKS.get(category, (category,)):
+        template_dir = _child_directory(TEMPLATES_DIR, candidate)
+        if not template_dir or not os.path.isdir(template_dir):
+            continue
+        chosen = get_random_file_from_dir(template_dir)
+        if chosen:
+            if candidate != category:
+                logger.warning(
+                    f"  [MediaManager] Sin plantillas en '{category}'. Usando '{candidate}'."
+                )
+            return chosen
+    return None
 
 # ==============================================================================
 # FUNCIONES DE DESCARGA (FOTOS Y VIDEOS DINÁMICOS)

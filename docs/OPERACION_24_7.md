@@ -28,6 +28,7 @@ Este documento describe cómo desplegar, comprobar y revertir las correcciones d
 | `MAX_AUDIO_CONCURRENCY` | `1` | Locuciones simultáneas del botón Escuchar. |
 | `MAX_CONTENT_LENGTH_BYTES` | `2097152` | Tamaño máximo del JSON. |
 | `MAX_SCENES` | `100` | Tope de escenas por tarea. |
+| `MIN_SCENES_RATIO` | `0.5` | Fracción mínima de escenas que deben renderizarse. Si no se alcanza, el video se descarta y se avisa `video_failed` en vez de subir un video recortado. `0` lo desactiva. |
 | `MAX_AD_DOWNLOAD_BYTES` | `209715200` | Tope de descarga de un anuncio. |
 | `MAX_IMAGE_DOWNLOAD_BYTES` | `26214400` | Tope de una imagen de noticia o mapa. |
 | `MAX_PEXELS_DOWNLOAD_BYTES` | `314572800` | Tope de un clip de Pexels. |

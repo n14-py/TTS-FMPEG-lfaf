@@ -146,6 +146,21 @@ def _guardar_anuncio(response, save_path, max_bytes):
         return save_path
     return None
 
+def _min_scenes_required(total):
+    """
+    Cantidad mínima de escenas renderizadas para dar el video por válido.
+    MIN_SCENES_RATIO (0 a 1, por defecto 0.5). Con 0 se desactiva el control.
+    """
+    try:
+        ratio = float(os.getenv("MIN_SCENES_RATIO", "0.5"))
+    except ValueError:
+        ratio = 0.5
+    ratio = min(1.0, max(0.0, ratio))
+    if ratio <= 0 or total <= 0:
+        return 1
+    return max(1, int(-(-total * ratio // 1)))
+
+
 # ==============================================================================
 # EL CEREBRO PRINCIPAL
 # ==============================================================================
@@ -289,6 +304,13 @@ def process_video_payload(payload):
 
         # CONCATENACIÓN FINAL CON EL MOTOR BLINDADO
         if len(escenas_renderizadas) > 0:
+            minimo = _min_scenes_required(len(scenes))
+            if len(escenas_renderizadas) < minimo:
+                logger.error(
+                    f"  [Orchestrator] Solo se renderizaron {len(escenas_renderizadas)} de {len(scenes)} escenas "
+                    f"(mínimo {minimo}). Se descarta el video incompleto para no publicarlo."
+                )
+                return None
             exito_final = concatenar_escenas(escenas_renderizadas, final_output_path, unique_id)
             if exito_final:
                 logger.info(f"========== ¡SISTEMA COMPLETADO EXITOSAMENTE! Video: {final_output_path} ==========")

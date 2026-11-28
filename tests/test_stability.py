@@ -69,6 +69,52 @@ class ResourceAndContractTests(unittest.TestCase):
         self.assertIn('"-b:a", "128k"', intro)
         self.assertIn('"-shortest"', intro)
 
+    def test_voice_names_as_layout_category_still_find_templates(self):
+        import media_manager
+
+        for category in ("mujer_1", "mujer_2", "hombre_1", "hombre_2", "Hombre", "mujer_layout_03.mp4",
+                         "sin presentador", "desconocida", None, ""):
+            path = media_manager.get_random_template(category)
+            self.assertTrue(path and os.path.isfile(path), "sin plantilla para %r" % (category,))
+        self.assertIn(os.sep + "mujer" + os.sep, media_manager.get_random_template("mujer_1"))
+        self.assertIn(os.sep + "hombre" + os.sep, media_manager.get_random_template("hombre_1"))
+        self.assertIn(os.sep + "intros" + os.sep, media_manager.get_random_template("intros"))
+
+    def test_template_category_cannot_escape_assets(self):
+        import media_manager
+
+        path = media_manager.get_random_template("../../etc")
+        self.assertTrue(path.startswith(config.TEMPLATES_DIR + os.sep))
+
+    def test_incomplete_video_is_not_published(self):
+        self.assertEqual(main_orchestrator._min_scenes_required(18), 9)
+        self.assertEqual(main_orchestrator._min_scenes_required(1), 1)
+        with patch.dict(os.environ, {"MIN_SCENES_RATIO": "0"}):
+            self.assertEqual(main_orchestrator._min_scenes_required(18), 1)
+        with patch.dict(os.environ, {"MIN_SCENES_RATIO": "basura"}):
+            self.assertEqual(main_orchestrator._min_scenes_required(18), 9)
+
+        scenes = [{"type": "pexels", "text": "t"} for _ in range(4)]
+        calls = {"n": 0}
+
+        def render(_termino, _overlay, _audio, _bgm, _sfx, _texto, output, *_rest):
+            calls["n"] += 1
+            if calls["n"] != 1:
+                return False
+            with open(output, "wb") as handle:
+                handle.write(b"x")
+            return True
+
+        with patch("main_orchestrator.tts_engine.generate_audio_clip", return_value="/tmp/no-audio.mp3"), \
+                patch("main_orchestrator.ffmpeg_pexels.renderizar_escena_pexels", side_effect=render), \
+                patch("main_orchestrator.concatenar_escenas", return_value=True) as concat:
+            self.assertIsNone(main_orchestrator.process_video_payload({"article_id": "x", "scenes": scenes}))
+            concat.assert_not_called()
+            calls["n"] = 0
+            with patch.dict(os.environ, {"MIN_SCENES_RATIO": "0.25"}):
+                self.assertIsNotNone(main_orchestrator.process_video_payload({"article_id": "x", "scenes": scenes}))
+            concat.assert_called_once()
+
     def test_concat_keeps_original_ffmpeg_arguments(self):
         captured = {}
 
