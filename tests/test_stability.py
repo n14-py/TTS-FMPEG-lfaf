@@ -107,6 +107,7 @@ class ResourceAndContractTests(unittest.TestCase):
 
         with patch("main_orchestrator.tts_engine.generate_audio_clip", return_value="/tmp/no-audio.mp3"), \
                 patch("main_orchestrator.ffmpeg_pexels.renderizar_escena_pexels", side_effect=render), \
+                patch("main_orchestrator.contexto_imagenes.preparar", return_value=[]), \
                 patch("main_orchestrator.concatenar_escenas", return_value=True) as concat:
             self.assertIsNone(main_orchestrator.process_video_payload({"article_id": "x", "scenes": scenes}))
             concat.assert_not_called()
