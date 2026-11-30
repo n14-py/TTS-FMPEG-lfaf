@@ -124,23 +124,42 @@ class BusquedaTests(unittest.TestCase):
 
 
 class MiniaturaTests(unittest.TestCase):
-    def test_parte_los_titulares_de_ejemplo(self):
-        uno = miniatura.partir_titular("Guterres exige reconocer a Palestina")
-        self.assertEqual(uno["kicker"], "GUTERRES EXIGE")
-        self.assertEqual(uno["medio"], "RECONOCER A")
-        self.assertEqual(uno["golpe"], "PALESTINA")
+    def _cerca(self, pixel, color, margen=18):
+        return all(abs(int(pixel[i]) - color[i]) <= margen for i in range(3))
 
-        dos = miniatura.partir_titular("Persecución y captura de cuatro delincuentes en Manta")
-        self.assertEqual(dos["kicker"], "PERSECUCIÓN Y CAPTURA")
-        self.assertEqual(dos["medio"], "DE CUATRO")
-        self.assertEqual(dos["golpe"], "DELINCUENTES")
-        self.assertEqual(dos["lugar"], "EN MANTA")
+    def test_sin_la_foto_original_no_arma_otra_miniatura(self):
+        carpeta = tempfile.mkdtemp()
+        try:
+            extra = os.path.join(carpeta, "extra.jpg")
+            _foto(extra, (180, 40, 40), (1000, 1400))
+            salida = os.path.join(carpeta, "mini.jpg")
+            self.assertFalse(miniatura.crear(
+                salida, "Guterres exige reconocer a Palestina",
+                [{"path": extra, "rol": "persona"}], [],
+            ))
+            self.assertFalse(os.path.exists(salida))
+        finally:
+            shutil.rmtree(carpeta)
 
-        tres = miniatura.partir_titular("Feminicidio en Goiás cae el sospechoso")
-        self.assertEqual(tres["kicker"], "FEMINICIDIO EN GOIÁS")
-        self.assertEqual(tres["medio"], "CAE EL")
-        self.assertEqual(tres["golpe"], "SOSPECHOSO")
-        self.assertEqual(tres["lugar"], "")
+    def test_la_base_es_la_foto_original_y_la_extra_queda_chica(self):
+        carpeta = tempfile.mkdtemp()
+        try:
+            original = os.path.join(carpeta, "original.jpg")
+            extra = os.path.join(carpeta, "extra.jpg")
+            _foto(original, (20, 70, 170))
+            _foto(extra, (210, 40, 40), (1000, 1400))
+            salida = os.path.join(carpeta, "mini.jpg")
+            self.assertTrue(miniatura.crear(
+                salida, "Guterres exige reconocer a Palestina",
+                [{"path": extra, "rol": "persona"}], [original],
+            ))
+            with Image.open(salida) as imagen:
+                self.assertEqual(imagen.size, (1280, 720))
+                self.assertTrue(self._cerca(imagen.getpixel((640, 280)), (20, 70, 170)))
+                self.assertTrue(self._cerca(imagen.getpixel((1110, 560)), (210, 40, 40)))
+                self.assertTrue(self._cerca(imagen.getpixel((200, 280)), (20, 70, 170)))
+        finally:
+            shutil.rmtree(carpeta)
 
     def test_la_miniatura_lleva_el_logo_y_no_un_credito(self):
         carpeta = tempfile.mkdtemp()
