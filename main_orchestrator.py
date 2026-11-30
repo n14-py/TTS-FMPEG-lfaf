@@ -16,6 +16,8 @@ from config import *
 
 import media_manager
 import background_fetcher
+import contexto_imagenes
+import miniatura
 import tts_engine
 import process_guard
 import scene_templates.ffmpeg_intro as ffmpeg_intro
@@ -146,6 +148,25 @@ def _guardar_anuncio(response, save_path, max_bytes):
         return save_path
     return None
 
+def _titular_payload(payload):
+    titulo = payload.get("youtube_title") or payload.get("title") or ""
+    if isinstance(titulo, str) and titulo.strip():
+        return titulo.strip()
+    for escena in payload.get("scenes") or []:
+        if isinstance(escena, dict) and escena.get("text"):
+            return str(escena.get("text")).strip()
+    return "Noticias"
+
+
+def _aplicar_miniatura(payload, ruta_jpg, imagenes_ctx, fotos_nota):
+    try:
+        if miniatura.crear(ruta_jpg, _titular_payload(payload), imagenes_ctx, fotos_nota):
+            return True
+    except Exception as exc:
+        logger.warning("  [Miniatura] No se pudo componer: %s", exc)
+    return False
+
+
 def _min_scenes_required(total):
     """
     Cantidad mínima de escenas renderizadas para dar el video por válido.
@@ -178,10 +199,23 @@ def process_video_payload(payload):
     archivos_temporales = []
     escenas_renderizadas = []
     miniatura_creada = False
+    fotos_nota = []
+    cuerpos = 0
+    imagenes_ctx = []
     
     logger.info(f"========== INICIANDO PRODUCCIÓN MATRICIAL: NOTICIA {article_id} ==========")
     
     try:
+        try:
+            imagenes_ctx = contexto_imagenes.preparar(payload, TEMP_IMG_DIR) or []
+        except Exception as exc:
+            logger.warning("  [Contexto] No se buscaron fotos extra: %s", exc)
+            imagenes_ctx = []
+        for imagen in imagenes_ctx:
+            ruta = imagen.get("path") if isinstance(imagen, dict) else None
+            if ruta:
+                archivos_temporales.append(ruta)
+
         for idx, scene in enumerate(scenes):
             if process_guard.cancellation_requested():
                 logger.error("  [Orchestrator] Producción cancelada por el supervisor de estabilidad.")
@@ -265,13 +299,25 @@ def process_video_payload(payload):
                 img_url = scene.get("image_url", "")
                 fondo_path = os.path.join(TEMP_IMG_DIR, f"bg_img_{unique_id}_{idx}.jpg")
                 fondo_path = background_fetcher.obtener_imagen_noticia(img_url, fondo_path)
-                
                 if fondo_path:
                     archivos_temporales.append(fondo_path)
+                    if fondo_path not in fotos_nota:
+                        fotos_nota.append(fondo_path)
+                fotos = contexto_imagenes.fotos_para_escena(imagenes_ctx, cuerpos, fondo_path)
+                cuerpos += 1
+                fondo_final = None
+                if len(fotos) >= 2 and audio_path:
+                    seq_path = os.path.join(TEMP_VIDEO_DIR, f"seq_{unique_id}_{idx}.mp4")
+                    if contexto_imagenes.armar_secuencia(fotos, audio_path, seq_path):
+                        archivos_temporales.append(seq_path)
+                        fondo_final = seq_path
+                if fondo_final is None:
+                    fondo_final = fotos[0] if fotos else fondo_path
+                if fondo_final:
                     overlay_path = media_manager.get_random_template(scene.get("layout_category", "hombre"))
                     if overlay_path:
                         exito = ffmpeg_universal.ensamblar_escena(
-                            fondo_path, overlay_path, audio_path, bgm_path, sfx_path, texto_guion, escena_output, local_ad_banner
+                            fondo_final, overlay_path, audio_path, bgm_path, sfx_path, texto_guion, escena_output, local_ad_banner
                         )
 
             elif scene_type == "ad_video":
@@ -313,6 +359,8 @@ def process_video_payload(payload):
                 return None
             exito_final = concatenar_escenas(escenas_renderizadas, final_output_path, unique_id)
             if exito_final:
+                if not _aplicar_miniatura(payload, thumbnail_output_path, imagenes_ctx, fotos_nota) and miniatura_creada:
+                    logger.info("  [Miniatura] Se mantiene el cuadro tomado de la escena.")
                 logger.info(f"========== ¡SISTEMA COMPLETADO EXITOSAMENTE! Video: {final_output_path} ==========")
                 return final_output_path
             else:

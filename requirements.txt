@@ -2,6 +2,7 @@ Flask
 gunicorn
 edge-tts
 requests
+Pillow
 boto3
 python-dotenv
 google-api-python-client
