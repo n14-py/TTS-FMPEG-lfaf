@@ -506,6 +506,8 @@ class ManualMaterialTests(unittest.TestCase):
         })
         self.assertEqual(fragmento["uso"], "fragmento")
         self.assertEqual(main_orchestrator._extension_video(fragmento["url"]), ".mp4")
+        self.assertEqual(main_orchestrator._extension_video("https://cdn.example/toma.webm"), ".mp4")
+        self.assertEqual(main_orchestrator._extension_audio("https://cdn.example/parte.flac"), ".flac")
         self.assertTrue(main_orchestrator._audio_de_escena({
             "type": "body",
             "audio_url": "https://cdn.example/nota.mp3",
@@ -544,6 +546,7 @@ class ManualMaterialTests(unittest.TestCase):
             "mezcla": [],
             "silencio": [],
             "voz": [],
+            "concat": [],
         }
 
         def falsa_descarga(url, save_path, max_bytes=None, timeout=None, etiqueta=None):
@@ -590,6 +593,12 @@ class ManualMaterialTests(unittest.TestCase):
                 handle.write(b"z" * 2048)
             return output
 
+        def falsa_concat(partes, output, _uid):
+            llamadas["concat"].append(list(partes))
+            with open(output, "wb") as handle:
+                handle.write(b"c" * 2048)
+            return True
+
         def falso_silencio(src, dest):
             llamadas["silencio"].append(src)
             with open(dest, "wb") as handle:
@@ -607,9 +616,9 @@ class ManualMaterialTests(unittest.TestCase):
                 patch("main_orchestrator.ffmpeg_ads.renderizar_ad_video", side_effect=falso_anuncio), \
                 patch("main_orchestrator.background_fetcher.obtener_imagen_noticia", side_effect=falsa_imagen), \
                 patch("main_orchestrator._locucion_sobre_video", side_effect=falsa_locucion), \
-                patch("main_orchestrator._mezclar_audio_original", side_effect=falsa_mezcla), \
+                patch("main_orchestrator._encadenar_audio_original", side_effect=falsa_mezcla), \
                 patch("main_orchestrator._silenciar_video", side_effect=falso_silencio), \
-                patch("main_orchestrator.concatenar_escenas", return_value=True), \
+                patch("main_orchestrator.concatenar_escenas", side_effect=falsa_concat), \
                 patch("main_orchestrator.process_guard.run", side_effect=subprocess.CalledProcessError(1, ["ffmpeg"])):
             resultado = main_orchestrator.process_video_payload({
                 "article_id": "manual-1",
@@ -645,7 +654,7 @@ class ManualMaterialTests(unittest.TestCase):
         self.assertEqual(llamadas["descarga"][0]["timeout"], 120)
         self.assertEqual(llamadas["anuncio"], [])
         self.assertEqual(llamadas["imagen"], [])
-        self.assertEqual(llamadas["silencio"], [])
+        self.assertEqual(len(llamadas["silencio"]), 1)
 
     def test_video_completo_usa_el_camino_del_anuncio(self):
         resultado, llamadas = self._producir([{
@@ -679,13 +688,17 @@ class ManualMaterialTests(unittest.TestCase):
             "voice": "hombre_1",
         }])
         self.assertIsNotNone(resultado)
-        self.assertEqual(llamadas["voz"], [])
+        self.assertTrue(llamadas["voz"])
         self.assertEqual(llamadas["locucion"], [])
         self.assertEqual(llamadas["silencio"], [])
-        self.assertEqual(llamadas["universal"], [])
+        self.assertEqual(llamadas["imagen"], ["https://api.noticias.lat/portada.jpg"])
+        self.assertEqual(len(llamadas["universal"]), 1)
+        self.assertTrue(llamadas["universal"][0].endswith(".jpg"))
         self.assertEqual(llamadas["pexels"], [])
         self.assertEqual(len(llamadas["anuncio"]), 1)
         self.assertTrue(llamadas["anuncio"][0].endswith(".mov"))
+        entregas = [partes for partes in llamadas["concat"] if len(partes) == 2]
+        self.assertEqual(len(entregas), 1)
 
     def test_pexels_con_video_propio_no_descarga_stock(self):
         resultado, llamadas = self._producir([{
@@ -836,10 +849,11 @@ class ManualMaterialTests(unittest.TestCase):
             duracion = main_orchestrator._duracion_segundos(salida)
             self.assertGreater(duracion, 1.5)
             self.assertTrue(ffmpeg_ads.tiene_audio(salida))
-            mezclado = main_orchestrator._mezclar_audio_original(voz, cama, mezcla)
+            mezclado = main_orchestrator._encadenar_audio_original(voz, cama, mezcla)
             self.assertTrue(mezclado)
             duracion_mix = main_orchestrator._duracion_segundos(mezcla)
-            self.assertLess(duracion_mix, 1.2)
+            self.assertGreater(duracion_mix, 2.0)
+            self.assertLess(duracion_mix, 3.2)
         finally:
             shutil.rmtree(directorio, ignore_errors=True)
 
