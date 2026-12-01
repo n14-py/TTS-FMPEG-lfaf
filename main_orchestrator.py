@@ -6,6 +6,7 @@ MAIN ORCHESTRATOR (NÚCLEO BLINDADO ANTI-CORRUPCIÓN)
 """
 
 import os
+import shutil
 import uuid
 import time
 import logging
@@ -203,7 +204,7 @@ def _extension_video(url):
 
 def _extension_audio(url):
     ext = _extension_de_url(url)
-    if ext in (".mp3", ".m4a", ".wav", ".aac", ".ogg"):
+    if ext in (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"):
         return ext
     return ".mp3"
 
@@ -339,16 +340,16 @@ def _locucion_sobre_video(video_path, audio_path, output_path):
     return _archivo_util(output_path)
 
 
-def _mezclar_audio_original(voz_path, cama_path, output_path):
-    """La locución sigue mandando. El audio cargado se oye debajo, sin alargar la escena."""
+def _encadenar_audio_original(voz_path, original_path, output_path):
+    """Primero habla el locutor. Después se escucha el audio original, entero."""
     cmd = [
         "ffmpeg", "-y",
         "-i", voz_path,
-        "-i", cama_path,
+        "-i", original_path,
         "-filter_complex",
-        "[0:a]aresample=48000[voz];"
-        "[1:a]aresample=48000,volume=0.35[cama];"
-        "[voz][cama]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a]",
+        "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[voz];"
+        "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[orig];"
+        "[voz][orig]concat=n=2:v=0:a=1[a]",
         "-map", "[a]",
         "-c:a", "libmp3lame",
         "-q:a", "4",
@@ -357,11 +358,57 @@ def _mezclar_audio_original(voz_path, cama_path, output_path):
     try:
         process_guard.run(cmd, timeout=180, check=True, log_label="Orchestrator audio original")
     except Exception as exc:
-        logger.warning("  [Orchestrator] El audio original no se mezcló y sigue la locución sola: %s", exc)
+        logger.warning("  [Orchestrator] El audio original no se encadenó y sigue la locución sola: %s", exc)
         return None
     if _archivo_util(output_path, minimo=1):
         return output_path
     return None
+
+
+def _copiar_medio(src, dest):
+    try:
+        shutil.copyfile(src, dest)
+    except OSError as exc:
+        logger.warning("  [Orchestrator] No pude copiar el material: %s", exc)
+        return False
+    return _archivo_util(dest, minimo=1)
+
+
+def _entregar_video_con_audio(scene, unique_id, idx, video_path, audio_path, bgm_path, sfx_path, texto, banner, output_path, temporales):
+    """
+    El locutor entrega el registro en la plantilla, con la foto de esa escena.
+    Después el video se ve completo y se escucha su audio, como un anuncio de video.
+    """
+    partes = []
+    if audio_path:
+        fondo = None
+        img_url = scene.get("image_url") or ""
+        if _es_archivo_descargable(img_url):
+            fondo_destino = os.path.join(TEMP_IMG_DIR, "entrega_img_%s_%s.jpg" % (unique_id, idx))
+            fondo = background_fetcher.obtener_imagen_noticia(img_url, fondo_destino)
+            if fondo:
+                temporales.append(fondo)
+        overlay = media_manager.get_random_template(scene.get("layout_category", "sin_presentador"))
+        entrega = os.path.join(TEMP_VIDEO_DIR, "entrega_%s_%s.mp4" % (unique_id, idx))
+        if fondo and overlay and ffmpeg_universal.ensamblar_escena(
+            fondo, overlay, audio_path, bgm_path, sfx_path, texto, entrega, banner
+        ) and _archivo_util(entrega, minimo=1):
+            temporales.append(entrega)
+            partes.append(entrega)
+        else:
+            logger.warning("  [Orchestrator] La entrega en plantilla no salió. El video completo se reproduce igual.")
+
+    solo = os.path.join(TEMP_VIDEO_DIR, "solo_%s_%s.mp4" % (unique_id, idx))
+    if not ffmpeg_ads.renderizar_ad_video(video_path, solo) or not _archivo_util(solo, minimo=1):
+        return False
+    temporales.append(solo)
+    partes.append(solo)
+    if len(partes) == 1:
+        return _copiar_medio(solo, output_path)
+    if concatenar_escenas(partes, output_path, "%s_%s" % (unique_id, idx)) and _archivo_util(output_path, minimo=1):
+        return True
+    logger.warning("  [Orchestrator] No pude unir la entrega con el video. Queda el video completo.")
+    return _copiar_medio(solo, output_path)
 
 
 def _min_scenes_required(total):
@@ -446,7 +493,9 @@ def process_video_payload(payload):
                     )
                 else:
                     archivos_temporales.append(local_video_manual)
-                    if video_manual["sin_sonido"]:
+                    # El fragmento es apoyo visual: el locutor sigue y el archivo no se escucha.
+                    # El completo se calla solo si la redacción lo marcó sin sonido.
+                    if video_manual["sin_sonido"] or video_manual["uso"] != "completo":
                         mudo = os.path.join(
                             TEMP_VIDEO_DIR,
                             "material_mudo_%s_%s%s" % (unique_id, idx, _extension_video(video_manual["url"])),
@@ -462,10 +511,10 @@ def process_video_payload(payload):
 
             es_completo = bool(video_manual and local_video_manual and video_manual["uso"] == "completo")
             es_fragmento = bool(video_manual and local_video_manual and not es_completo)
-            conserva_sonido = bool(es_completo and video_manual and not video_manual["sin_sonido"])
+            con_audio_original = bool(es_completo and video_manual and not video_manual["sin_sonido"])
 
             audio_path = None
-            if scene_type != "ad_video" and not conserva_sonido:
+            if scene_type != "ad_video":
                 if not texto_guion:
                     logger.warning(f"  [Orchestrator] Escena {idx} sin texto. Poniendo un silencio para no romper nada.")
                     audio_filename = f"audio_{unique_id}_{idx}.mp3"
@@ -523,10 +572,12 @@ def process_video_payload(payload):
                 if _archivo_util(local_audio, minimo=1):
                     archivos_temporales.append(local_audio)
                     mezclado = os.path.join(TEMP_VIDEO_DIR, "voz_material_%s_%s.mp3" % (unique_id, idx))
-                    cama = _mezclar_audio_original(audio_path, local_audio, mezclado)
+                    cama = _encadenar_audio_original(audio_path, local_audio, mezclado)
                     if cama:
                         archivos_temporales.append(cama)
                         audio_path = cama
+                        bgm_path = None
+                        sfx_path = None
                 else:
                     logger.warning("  [Orchestrator] No se pudo bajar el audio original. Sigue la locución.")
 
@@ -534,8 +585,19 @@ def process_video_payload(payload):
             exito = False
             manual_resuelta = False
 
-            if es_completo:
-                logger.info("  [Orchestrator] Video original completo. Entra como el anuncio de video, sin Pexels.")
+            if es_completo and con_audio_original:
+                logger.info("  [Orchestrator] Video completo con audio. El locutor lo entrega y después se reproduce entero.")
+                exito = _entregar_video_con_audio(
+                    scene, unique_id, idx, local_video_manual, audio_path, bgm_path, sfx_path,
+                    texto_guion, local_ad_banner, escena_output, archivos_temporales
+                )
+                manual_resuelta = bool(exito and os.path.exists(escena_output))
+                if not manual_resuelta:
+                    exito = False
+                    logger.warning("  [Orchestrator] El video completo no pudo armarse. La escena sigue por su plantilla.")
+
+            elif es_completo:
+                logger.info("  [Orchestrator] Video original completo, sin su audio. Entra como el anuncio de video.")
                 if audio_path:
                     temp_solo = os.path.join(TEMP_VIDEO_DIR, "solo_%s_%s.mp4" % (unique_id, idx))
                     if ffmpeg_ads.renderizar_ad_video(local_video_manual, temp_solo):
