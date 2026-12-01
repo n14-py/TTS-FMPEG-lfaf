@@ -10,6 +10,7 @@ import uuid
 import time
 import logging
 import gc
+import urllib.parse
 import requests
 import subprocess
 from config import *
@@ -99,12 +100,13 @@ def _max_ad_bytes():
         return 200 * 1024 * 1024
 
 
-def descargar_recurso_ad(url, save_path):
-    max_bytes = _max_ad_bytes()
+def descargar_recurso_ad(url, save_path, max_bytes=None, timeout=15, etiqueta="recurso publicitario"):
+    if max_bytes is None:
+        max_bytes = _max_ad_bytes()
     for attempt in range(3):
         try:
-            logger.info(f"  [Orchestrator] Descargando recurso publicitario: {url}")
-            r = requests.get(url, stream=True, timeout=15)
+            logger.info("  [Orchestrator] Descargando %s: %s", etiqueta, url)
+            r = requests.get(url, stream=True, timeout=timeout)
             try:
                 saved = _guardar_anuncio(r, save_path, max_bytes)
             finally:
@@ -146,6 +148,222 @@ def _guardar_anuncio(response, save_path, max_bytes):
         return save_path
     return None
 
+
+# Un enlace de YouTube, TikTok o Facebook llega como referencia. No es un archivo.
+_HOSTS_SOLO_REFERENCIA = (
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "facebook.com",
+    "fb.watch",
+    "instagram.com",
+    "twitter.com",
+    "x.com",
+)
+_EXT_NO_VIDEO = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+
+
+def _max_material_bytes():
+    try:
+        return max(1, int(os.getenv("MAX_MATERIAL_DOWNLOAD_BYTES", str(512 * 1024 * 1024))))
+    except ValueError:
+        return 512 * 1024 * 1024
+
+
+def _es_archivo_descargable(url):
+    if not isinstance(url, str):
+        return False
+    limpio = url.strip()
+    if not limpio or len(limpio) > 2000:
+        return False
+    partes = urllib.parse.urlparse(limpio)
+    if partes.scheme not in ("http", "https") or not partes.netloc:
+        return False
+    host = partes.netloc.lower().split("@")[-1].split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    for bloqueado in _HOSTS_SOLO_REFERENCIA:
+        if host == bloqueado or host.endswith("." + bloqueado):
+            return False
+    return True
+
+
+def _extension_de_url(url):
+    ruta = urllib.parse.urlparse(url).path.lower()
+    return os.path.splitext(ruta)[1]
+
+
+def _extension_video(url):
+    ext = _extension_de_url(url)
+    if ext in (".mp4", ".mov", ".avi"):
+        return ext
+    # webm, mkv y m4v se guardan como .mp4 para que la plantilla los trate como video.
+    return ".mp4"
+
+
+def _extension_audio(url):
+    ext = _extension_de_url(url)
+    if ext in (".mp3", ".m4a", ".wav", ".aac", ".ogg"):
+        return ext
+    return ".mp3"
+
+
+def _video_de_escena(scene):
+    """
+    Video que cargó la redacción en una noticia manual.
+    La noticia de siempre no trae video_url y esta función devuelve None.
+    """
+    if not isinstance(scene, dict):
+        return None
+    tipo = scene.get("type") or "body"
+    if tipo not in ("body", "pexels"):
+        return None
+    url = scene.get("video_url")
+    if not _es_archivo_descargable(url) and scene.get("material_tipo") == "video":
+        url = scene.get("material_url")
+    if not _es_archivo_descargable(url):
+        return None
+    url = url.strip()
+    if _extension_de_url(url) in _EXT_NO_VIDEO:
+        return None
+    uso = str(scene.get("material_uso") or "").strip().lower()
+    return {
+        "url": url,
+        "uso": "completo" if uso == "completo" else "fragmento",
+        "sin_sonido": scene.get("sin_sonido") in (True, "true", "si", "sí", "1", 1),
+    }
+
+
+def _audio_de_escena(scene):
+    if not isinstance(scene, dict) or scene.get("type") == "ad_video":
+        return None
+    url = scene.get("audio_url")
+    if not _es_archivo_descargable(url) and scene.get("material_tipo") == "audio":
+        url = scene.get("material_url")
+    if not _es_archivo_descargable(url):
+        return None
+    return url.strip()
+
+
+def _archivo_util(path, minimo=1024):
+    try:
+        return bool(path and os.path.exists(path) and os.path.getsize(path) > minimo)
+    except OSError:
+        return False
+
+
+def _duracion_segundos(path):
+    try:
+        resultado = process_guard.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            timeout=20,
+            capture_output=True,
+            check=True,
+            log_label="ffprobe material",
+        )
+        valor = float((resultado.stdout or "").strip())
+    except Exception:
+        return None
+    if valor > 0:
+        return valor
+    return None
+
+
+def _silenciar_video(src, dest):
+    """Quita el audio del archivo original. El plano queda igual."""
+    try:
+        process_guard.run(
+            ["ffmpeg", "-y", "-i", src, "-c:v", "copy", "-an", dest],
+            timeout=180,
+            check=True,
+            log_label="Orchestrator silenciar material",
+        )
+    except Exception:
+        logger.warning("  [Orchestrator] No se pudo copiar el video mudo. Se reencodifica.")
+        try:
+            process_guard.run(
+                [
+                    "ffmpeg", "-y", "-i", src, "-an",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    dest,
+                ],
+                timeout=600,
+                check=True,
+                log_label="Orchestrator silenciar material",
+            )
+        except Exception as exc:
+            logger.warning("  [Orchestrator] El video original sigue con su audio: %s", exc)
+            return None
+    if _archivo_util(dest, minimo=1):
+        return dest
+    return None
+
+
+def _locucion_sobre_video(video_path, audio_path, output_path):
+    """
+    Mantiene el video completo, con el mismo encuadre del anuncio,
+    y pone la locución al principio. El resto sigue en silencio.
+    """
+    duracion = _duracion_segundos(video_path)
+    if not duracion:
+        return False
+    filtro = (
+        "[1:a]apad=whole_dur=%.3f,aresample=48000,"
+        "aformat=sample_fmts=fltp:channel_layouts=stereo[a]"
+    ) % duracion
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", video_path,
+        "-i", audio_path,
+        "-filter_complex", filtro,
+        "-map", "0:v",
+        "-map", "[a]",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-ar", "48000",
+        "-ac", "2",
+        "-b:a", "128k",
+        "-t", "%.3f" % duracion,
+        output_path,
+    ]
+    try:
+        process_guard.run(cmd, timeout=600, check=True, log_label="Orchestrator locucion material")
+    except Exception as exc:
+        logger.error("  [Orchestrator] No pude poner la locución sobre el video original: %s", exc)
+        return False
+    return _archivo_util(output_path)
+
+
+def _mezclar_audio_original(voz_path, cama_path, output_path):
+    """La locución sigue mandando. El audio cargado se oye debajo, sin alargar la escena."""
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", voz_path,
+        "-i", cama_path,
+        "-filter_complex",
+        "[0:a]aresample=48000[voz];"
+        "[1:a]aresample=48000,volume=0.35[cama];"
+        "[voz][cama]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a]",
+        "-map", "[a]",
+        "-c:a", "libmp3lame",
+        "-q:a", "4",
+        output_path,
+    ]
+    try:
+        process_guard.run(cmd, timeout=180, check=True, log_label="Orchestrator audio original")
+    except Exception as exc:
+        logger.warning("  [Orchestrator] El audio original no se mezcló y sigue la locución sola: %s", exc)
+        return None
+    if _archivo_util(output_path, minimo=1):
+        return output_path
+    return None
+
+
 def _min_scenes_required(total):
     """
     Cantidad mínima de escenas renderizadas para dar el video por válido.
@@ -171,6 +389,13 @@ def process_video_payload(payload):
     if not scenes:
         return None
 
+    material_original = payload.get("material_original")
+    if isinstance(material_original, list) and material_original:
+        logger.info(
+            "  [Orchestrator] Noticia manual con %s archivos de la redacción.",
+            len(material_original),
+        )
+
     unique_id = uuid.uuid4().hex[:8]
     final_output_path = os.path.join(OUTPUT_DIR, f"{article_id}.mp4")
     thumbnail_output_path = os.path.join(OUTPUT_DIR, f"{article_id}.jpg") 
@@ -190,12 +415,57 @@ def process_video_payload(payload):
             
             scene_type = scene.get("type", "body") 
             texto_guion = scene.get("text", "")
+            if scene_type == "body" and not scene.get("image_url"):
+                if scene.get("material_tipo") == "imagen" and _es_archivo_descargable(scene.get("material_url")):
+                    scene["image_url"] = scene.get("material_url").strip()
             
             ad_media_url = scene.get("ad_media_url")
             ad_banner_url = scene.get("ad_banner_url")
 
+            # Noticia manual: video_url es el archivo de la redacción.
+            # Si no viene, la escena sigue por intro, body, pexels, mapa o anuncio.
+            video_manual = _video_de_escena(scene)
+            local_video_manual = None
+            if video_manual:
+                temp_video = os.path.join(
+                    TEMP_VIDEO_DIR,
+                    "material_%s_%s%s" % (unique_id, idx, _extension_video(video_manual["url"])),
+                )
+                local_video_manual = descargar_recurso_ad(
+                    video_manual["url"],
+                    temp_video,
+                    max_bytes=_max_material_bytes(),
+                    timeout=120,
+                    etiqueta="video original",
+                )
+                if not _archivo_util(local_video_manual):
+                    local_video_manual = None
+                    logger.warning(
+                        "  [Orchestrator] No se pudo bajar el video de la noticia manual. "
+                        "La escena sigue por su plantilla."
+                    )
+                else:
+                    archivos_temporales.append(local_video_manual)
+                    if video_manual["sin_sonido"]:
+                        mudo = os.path.join(
+                            TEMP_VIDEO_DIR,
+                            "material_mudo_%s_%s%s" % (unique_id, idx, _extension_video(video_manual["url"])),
+                        )
+                        silenciado = _silenciar_video(local_video_manual, mudo)
+                        if silenciado:
+                            archivos_temporales.append(silenciado)
+                            local_video_manual = silenciado
+                        else:
+                            logger.warning(
+                                "  [Orchestrator] No pude quitar el audio del video original. Se usa el archivo tal cual."
+                            )
+
+            es_completo = bool(video_manual and local_video_manual and video_manual["uso"] == "completo")
+            es_fragmento = bool(video_manual and local_video_manual and not es_completo)
+            conserva_sonido = bool(es_completo and video_manual and not video_manual["sin_sonido"])
+
             audio_path = None
-            if scene_type != "ad_video":
+            if scene_type != "ad_video" and not conserva_sonido:
                 if not texto_guion:
                     logger.warning(f"  [Orchestrator] Escena {idx} sin texto. Poniendo un silencio para no romper nada.")
                     audio_filename = f"audio_{unique_id}_{idx}.mp3"
@@ -213,8 +483,10 @@ def process_video_payload(payload):
                     audio_path = tts_engine.generate_audio_clip(texto_guion, voz_elegida, audio_filename)
                     if audio_path:
                         archivos_temporales.append(audio_path)
-                    else:
+                    elif not es_completo:
                         continue
+                    else:
+                        logger.warning("  [Orchestrator] Sin locución. El video completo se reproduce igual.")
 
             bgm_mood = scene.get("bgm_mood")
             bgm_path = media_manager.get_random_bgm(bgm_mood) if bgm_mood else None
@@ -235,10 +507,69 @@ def process_video_payload(payload):
                 local_ad_banner = descargar_recurso_ad(ad_banner_url, temp_banner_path)
                 if local_ad_banner: archivos_temporales.append(local_ad_banner)
 
+            audio_original_url = None if es_completo else _audio_de_escena(scene)
+            if audio_original_url and audio_path:
+                temp_audio = os.path.join(
+                    TEMP_VIDEO_DIR,
+                    "audio_original_%s_%s%s" % (unique_id, idx, _extension_audio(audio_original_url)),
+                )
+                local_audio = descargar_recurso_ad(
+                    audio_original_url,
+                    temp_audio,
+                    max_bytes=_max_material_bytes(),
+                    timeout=120,
+                    etiqueta="audio original",
+                )
+                if _archivo_util(local_audio, minimo=1):
+                    archivos_temporales.append(local_audio)
+                    mezclado = os.path.join(TEMP_VIDEO_DIR, "voz_material_%s_%s.mp3" % (unique_id, idx))
+                    cama = _mezclar_audio_original(audio_path, local_audio, mezclado)
+                    if cama:
+                        archivos_temporales.append(cama)
+                        audio_path = cama
+                else:
+                    logger.warning("  [Orchestrator] No se pudo bajar el audio original. Sigue la locución.")
+
             escena_output = os.path.join(TEMP_VIDEO_DIR, f"escena_{unique_id}_{idx}.mp4")
             exito = False
+            manual_resuelta = False
 
-            if scene_type == "intro":
+            if es_completo:
+                logger.info("  [Orchestrator] Video original completo. Entra como el anuncio de video, sin Pexels.")
+                if audio_path:
+                    temp_solo = os.path.join(TEMP_VIDEO_DIR, "solo_%s_%s.mp4" % (unique_id, idx))
+                    if ffmpeg_ads.renderizar_ad_video(local_video_manual, temp_solo):
+                        archivos_temporales.append(temp_solo)
+                        exito = _locucion_sobre_video(temp_solo, audio_path, escena_output)
+                        if not exito and _archivo_util(temp_solo, minimo=1):
+                            try:
+                                os.replace(temp_solo, escena_output)
+                                exito = _archivo_util(escena_output, minimo=1)
+                            except OSError:
+                                exito = False
+                else:
+                    exito = ffmpeg_ads.renderizar_ad_video(local_video_manual, escena_output)
+                manual_resuelta = bool(exito and os.path.exists(escena_output))
+                if not manual_resuelta:
+                    exito = False
+                    logger.warning("  [Orchestrator] El video completo no pudo armarse. La escena sigue por su plantilla.")
+
+            elif es_fragmento and audio_path:
+                logger.info("  [Orchestrator] Video original dentro de la plantilla. Esta escena no busca en Pexels.")
+                overlay_path = media_manager.get_random_template(scene.get("layout_category", "sin_presentador"))
+                if overlay_path:
+                    exito = ffmpeg_universal.ensamblar_escena(
+                        local_video_manual, overlay_path, audio_path, bgm_path, sfx_path,
+                        texto_guion, escena_output, local_ad_banner
+                    )
+                manual_resuelta = bool(exito and os.path.exists(escena_output))
+                if not manual_resuelta:
+                    exito = False
+                    logger.warning("  [Orchestrator] El video no entró en la plantilla. La escena sigue por su camino de siempre.")
+
+            if manual_resuelta:
+                pass
+            elif scene_type == "intro":
                 intro_path = media_manager.get_random_template("intros")
                 if intro_path:
                     exito = ffmpeg_intro.ensamblar_intro(

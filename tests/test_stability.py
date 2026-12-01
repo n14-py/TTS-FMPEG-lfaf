@@ -466,6 +466,384 @@ class GunicornInvalidRequestTests(unittest.TestCase):
                 proc.wait(timeout=5)
 
 
+class ManualMaterialTests(unittest.TestCase):
+    def test_solo_la_noticia_manual_trae_video(self):
+        self.assertIsNone(main_orchestrator._video_de_escena({}))
+        self.assertIsNone(main_orchestrator._video_de_escena({"type": "pexels", "termino_busqueda": "news"}))
+        self.assertIsNone(main_orchestrator._video_de_escena({
+            "type": "body",
+            "image_url": "https://cdn.example/foto.jpg",
+        }))
+        self.assertIsNone(main_orchestrator._video_de_escena({
+            "type": "ad_video",
+            "video_url": "https://cdn.example/comercial.mp4",
+            "ad_media_url": "https://cdn.example/comercial.mp4",
+        }))
+        self.assertIsNone(main_orchestrator._video_de_escena({
+            "type": "intro",
+            "video_url": "https://cdn.example/toma.mp4",
+        }))
+        self.assertIsNone(main_orchestrator._video_de_escena({
+            "type": "body",
+            "video_url": "https://www.youtube.com/watch?v=abc123",
+        }))
+        self.assertIsNone(main_orchestrator._video_de_escena({
+            "type": "body",
+            "video_url": "https://cdn.example/foto.jpg",
+        }))
+        completo = main_orchestrator._video_de_escena({
+            "type": "body",
+            "video_url": "https://api.noticias.lat/uploads/working-public/toma.mp4",
+            "material_uso": "completo",
+            "sin_sonido": True,
+        })
+        self.assertEqual(completo["uso"], "completo")
+        self.assertTrue(completo["sin_sonido"])
+        fragmento = main_orchestrator._video_de_escena({
+            "type": "pexels",
+            "video_url": "https://api.noticias.lat/uploads/working-public/clip.webm",
+            "material_tipo": "video",
+        })
+        self.assertEqual(fragmento["uso"], "fragmento")
+        self.assertEqual(main_orchestrator._extension_video(fragmento["url"]), ".mp4")
+        self.assertTrue(main_orchestrator._audio_de_escena({
+            "type": "body",
+            "audio_url": "https://cdn.example/nota.mp3",
+        }))
+        self.assertIsNone(main_orchestrator._audio_de_escena({
+            "type": "ad_video",
+            "audio_url": "https://cdn.example/nota.mp3",
+        }))
+
+    def test_el_anuncio_conserva_el_timeout_corto(self):
+        class _Respuesta:
+            status_code = 404
+
+            def close(self):
+                return None
+
+            def iter_content(self, chunk_size=8192):
+                return iter(())
+
+        with patch("main_orchestrator.requests.get", return_value=_Respuesta()) as pedido:
+            self.assertIsNone(main_orchestrator.descargar_recurso_ad(
+                "https://cdn.example/anuncio.mp4",
+                "/tmp/anuncio-timeout-manual.bin",
+            ))
+        self.assertGreaterEqual(pedido.call_count, 1)
+        self.assertEqual(pedido.call_args.kwargs["timeout"], 15)
+
+    def _producir(self, scenes, descargar=None):
+        llamadas = {
+            "descarga": [],
+            "universal": [],
+            "pexels": [],
+            "anuncio": [],
+            "imagen": [],
+            "locucion": [],
+            "mezcla": [],
+            "silencio": [],
+            "voz": [],
+        }
+
+        def falsa_descarga(url, save_path, max_bytes=None, timeout=None, etiqueta=None):
+            llamadas["descarga"].append({"url": url, "max_bytes": max_bytes, "timeout": timeout})
+            if descargar == "falla":
+                return None
+            with open(save_path, "wb") as handle:
+                handle.write(b"m" * 2048)
+            return save_path
+
+        def falsa_universal(fondo, _overlay, _audio, _bgm, _sfx, _texto, output, _banner=None):
+            llamadas["universal"].append(fondo)
+            with open(output, "wb") as handle:
+                handle.write(b"u" * 2048)
+            return True
+
+        def falsa_pexels(termino, _overlay, _audio, _bgm, _sfx, _texto, output, _uid, _banner=None):
+            llamadas["pexels"].append(termino)
+            with open(output, "wb") as handle:
+                handle.write(b"p" * 2048)
+            return True
+
+        def falso_anuncio(media, output):
+            llamadas["anuncio"].append(media)
+            with open(output, "wb") as handle:
+                handle.write(b"a" * 2048)
+            return True
+
+        def falsa_imagen(url, save_path, retries=3):
+            llamadas["imagen"].append(url)
+            with open(save_path, "wb") as handle:
+                handle.write(b"i" * 2048)
+            return save_path
+
+        def falsa_locucion(_video, _audio, output):
+            llamadas["locucion"].append(output)
+            with open(output, "wb") as handle:
+                handle.write(b"l" * 2048)
+            return True
+
+        def falsa_mezcla(_voz, cama, output):
+            llamadas["mezcla"].append(cama)
+            with open(output, "wb") as handle:
+                handle.write(b"z" * 2048)
+            return output
+
+        def falso_silencio(src, dest):
+            llamadas["silencio"].append(src)
+            with open(dest, "wb") as handle:
+                handle.write(b"s" * 2048)
+            return dest
+
+        def falsa_voz(texto, _voz, _nombre):
+            llamadas["voz"].append(texto)
+            return "/tmp/voz-manual.mp3"
+
+        with patch("main_orchestrator.tts_engine.generate_audio_clip", side_effect=falsa_voz), \
+                patch("main_orchestrator.descargar_recurso_ad", side_effect=falsa_descarga), \
+                patch("main_orchestrator.ffmpeg_universal.ensamblar_escena", side_effect=falsa_universal), \
+                patch("main_orchestrator.ffmpeg_pexels.renderizar_escena_pexels", side_effect=falsa_pexels), \
+                patch("main_orchestrator.ffmpeg_ads.renderizar_ad_video", side_effect=falso_anuncio), \
+                patch("main_orchestrator.background_fetcher.obtener_imagen_noticia", side_effect=falsa_imagen), \
+                patch("main_orchestrator._locucion_sobre_video", side_effect=falsa_locucion), \
+                patch("main_orchestrator._mezclar_audio_original", side_effect=falsa_mezcla), \
+                patch("main_orchestrator._silenciar_video", side_effect=falso_silencio), \
+                patch("main_orchestrator.concatenar_escenas", return_value=True), \
+                patch("main_orchestrator.process_guard.run", side_effect=subprocess.CalledProcessError(1, ["ffmpeg"])):
+            resultado = main_orchestrator.process_video_payload({
+                "article_id": "manual-1",
+                "scenes": scenes,
+            })
+        return resultado, llamadas
+
+    def test_fragmento_entra_en_la_plantilla_y_no_pide_pexels(self):
+        resultado, llamadas = self._producir([
+            {
+                "type": "body",
+                "text": "En este tramo se ve el registro del lugar.",
+                "image_url": "https://api.noticias.lat/portada.jpg",
+                "video_url": "https://api.noticias.lat/uploads/working-public/toma.webm",
+                "material_tipo": "video",
+                "material_uso": "fragmento",
+                "layout_category": "mujer",
+                "voice": "mujer_1",
+            },
+            {
+                "type": "pexels",
+                "text": "La ciudad sigue el operativo durante la madrugada.",
+                "termino_busqueda": "city night",
+                "layout_category": "hombre",
+                "voice": "hombre_1",
+            },
+        ])
+        self.assertIsNotNone(resultado)
+        self.assertEqual(llamadas["pexels"], ["city night"])
+        self.assertEqual(len(llamadas["universal"]), 1)
+        self.assertTrue(llamadas["universal"][0].endswith(".mp4"))
+        self.assertIn("toma.webm", llamadas["descarga"][0]["url"])
+        self.assertEqual(llamadas["descarga"][0]["timeout"], 120)
+        self.assertEqual(llamadas["anuncio"], [])
+        self.assertEqual(llamadas["imagen"], [])
+        self.assertEqual(llamadas["silencio"], [])
+
+    def test_video_completo_usa_el_camino_del_anuncio(self):
+        resultado, llamadas = self._producir([{
+            "type": "body",
+            "text": "Ahora vemos el video completo, tal como fue cargado.",
+            "image_url": "https://api.noticias.lat/portada.jpg",
+            "video_url": "https://api.noticias.lat/uploads/working-public/toma.mp4",
+            "material_tipo": "video",
+            "material_uso": "completo",
+            "sin_sonido": True,
+            "layout_category": "sin_presentador",
+            "voice": "hombre_1",
+        }])
+        self.assertIsNotNone(resultado)
+        self.assertEqual(llamadas["pexels"], [])
+        self.assertEqual(llamadas["universal"], [])
+        self.assertEqual(llamadas["imagen"], [])
+        self.assertEqual(len(llamadas["anuncio"]), 1)
+        self.assertEqual(len(llamadas["silencio"]), 1)
+        self.assertEqual(len(llamadas["locucion"]), 1)
+        self.assertTrue(llamadas["voz"])
+
+    def test_video_completo_con_sonido_no_pisa_el_audio_original(self):
+        resultado, llamadas = self._producir([{
+            "type": "body",
+            "text": "Ahora vemos el video completo de la nota.",
+            "image_url": "https://api.noticias.lat/portada.jpg",
+            "video_url": "https://api.noticias.lat/uploads/working-public/nota.mov",
+            "material_uso": "completo",
+            "sin_sonido": False,
+            "voice": "hombre_1",
+        }])
+        self.assertIsNotNone(resultado)
+        self.assertEqual(llamadas["voz"], [])
+        self.assertEqual(llamadas["locucion"], [])
+        self.assertEqual(llamadas["silencio"], [])
+        self.assertEqual(llamadas["universal"], [])
+        self.assertEqual(llamadas["pexels"], [])
+        self.assertEqual(len(llamadas["anuncio"]), 1)
+        self.assertTrue(llamadas["anuncio"][0].endswith(".mov"))
+
+    def test_pexels_con_video_propio_no_descarga_stock(self):
+        resultado, llamadas = self._producir([{
+            "type": "pexels",
+            "text": "El móvil muestra el momento del operativo.",
+            "termino_busqueda": "police night",
+            "video_url": "https://api.noticias.lat/uploads/working-public/movil.mp4",
+            "material_uso": "fragmento",
+            "layout_category": "hombre",
+            "voice": "hombre_1",
+        }])
+        self.assertIsNotNone(resultado)
+        self.assertEqual(llamadas["pexels"], [])
+        self.assertEqual(len(llamadas["universal"]), 1)
+        self.assertTrue(llamadas["universal"][0].endswith(".mp4"))
+
+    def test_si_el_video_no_baja_la_escena_sigue_con_la_foto(self):
+        resultado, llamadas = self._producir([{
+            "type": "body",
+            "text": "La imagen permanece cuando el archivo no está.",
+            "image_url": "https://api.noticias.lat/portada.jpg",
+            "video_url": "https://api.noticias.lat/uploads/working-public/toma.mp4",
+            "material_uso": "fragmento",
+            "layout_category": "hombre",
+            "voice": "hombre_1",
+        }], descargar="falla")
+        self.assertIsNotNone(resultado)
+        self.assertEqual(llamadas["imagen"], ["https://api.noticias.lat/portada.jpg"])
+        self.assertEqual(llamadas["anuncio"], [])
+        self.assertEqual(llamadas["pexels"], [])
+        self.assertEqual(len(llamadas["universal"]), 1)
+        self.assertTrue(llamadas["universal"][0].endswith(".jpg"))
+
+    def test_noticia_de_siempre_no_cambia_de_camino(self):
+        resultado, llamadas = self._producir([
+            {
+                "type": "body",
+                "text": "La foto de la nota sigue en la plantilla.",
+                "image_url": "https://cdn.example/foto.jpg",
+                "layout_category": "hombre",
+                "voice": "mujer_1",
+            },
+            {
+                "type": "pexels",
+                "text": "El plano de archivo se busca como siempre.",
+                "termino_busqueda": "breaking news",
+                "layout_category": "mujer",
+                "voice": "hombre_1",
+            },
+            {
+                "type": "ad_video",
+                "layout_category": "sin_presentador",
+                "ad_media_url": "https://cdn.example/anuncio.mp4",
+                "video_url": "https://cdn.example/no-usar.mp4",
+            },
+        ])
+        self.assertIsNotNone(resultado)
+        self.assertEqual(llamadas["imagen"], ["https://cdn.example/foto.jpg"])
+        self.assertEqual(llamadas["pexels"], ["breaking news"])
+        self.assertEqual(len(llamadas["universal"]), 1)
+        self.assertTrue(llamadas["universal"][0].endswith(".jpg"))
+        self.assertEqual(len(llamadas["anuncio"]), 1)
+        self.assertEqual([item["url"] for item in llamadas["descarga"]], ["https://cdn.example/anuncio.mp4"])
+        self.assertIsNone(llamadas["descarga"][0]["timeout"])
+        self.assertIsNone(llamadas["descarga"][0]["max_bytes"])
+        self.assertEqual(llamadas["locucion"], [])
+        self.assertEqual(llamadas["silencio"], [])
+        self.assertEqual(llamadas["mezcla"], [])
+
+    def test_audio_original_queda_debajo_de_la_locucion(self):
+        resultado, llamadas = self._producir([{
+            "type": "body",
+            "text": "El parte se escucha mientras la foto permanece.",
+            "image_url": "https://cdn.example/foto.jpg",
+            "audio_url": "https://api.noticias.lat/uploads/working-public/parte.mp3",
+            "material_tipo": "audio",
+            "layout_category": "sin_presentador",
+            "voice": "hombre_1",
+        }])
+        self.assertIsNotNone(resultado)
+        self.assertEqual(llamadas["imagen"], ["https://cdn.example/foto.jpg"])
+        self.assertEqual(len(llamadas["mezcla"]), 1)
+        self.assertTrue(llamadas["mezcla"][0].endswith(".mp3"))
+        self.assertEqual(llamadas["pexels"], [])
+        self.assertEqual(llamadas["anuncio"], [])
+
+    def test_imagen_manual_sin_image_url_usa_el_archivo(self):
+        resultado, llamadas = self._producir([{
+            "type": "body",
+            "text": "Esta imagen muestra el material original de la cobertura.",
+            "material_tipo": "imagen",
+            "material_url": "https://api.noticias.lat/uploads/working-public/foto.jpg",
+            "layout_category": "mujer",
+            "voice": "mujer_1",
+        }])
+        self.assertIsNotNone(resultado)
+        self.assertEqual(
+            llamadas["imagen"],
+            ["https://api.noticias.lat/uploads/working-public/foto.jpg"],
+        )
+        self.assertEqual(llamadas["pexels"], [])
+
+    def test_locucion_no_corta_el_video_completo(self):
+        import scene_templates.ffmpeg_ads as ffmpeg_ads
+
+        directorio = os.path.join(config.TEMP_VIDEO_DIR, "prueba_material_manual")
+        if os.path.isdir(directorio):
+            shutil.rmtree(directorio)
+        os.makedirs(directorio)
+        video = os.path.join(directorio, "toma.mp4")
+        voz = os.path.join(directorio, "voz.mp3")
+        mudo = os.path.join(directorio, "mudo.mp4")
+        solo = os.path.join(directorio, "solo.mp4")
+        salida = os.path.join(directorio, "escena.mp4")
+        cama = os.path.join(directorio, "parte.mp3")
+        mezcla = os.path.join(directorio, "mezcla.mp3")
+        try:
+            self.assertEqual(subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-f", "lavfi", "-i", "color=c=0x224466:s=320x180:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                    "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    video,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode, 0)
+            self.assertEqual(subprocess.run(
+                [
+                    "ffmpeg", "-y", "-f", "lavfi",
+                    "-i", "sine=frequency=880:sample_rate=48000:duration=0.4",
+                    "-q:a", "9", voz,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode, 0)
+            self.assertEqual(subprocess.run(
+                [
+                    "ffmpeg", "-y", "-f", "lavfi",
+                    "-i", "sine=frequency=220:sample_rate=48000:duration=2",
+                    "-q:a", "9", cama,
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode, 0)
+            self.assertTrue(main_orchestrator._silenciar_video(video, mudo))
+            self.assertFalse(ffmpeg_ads.tiene_audio(mudo))
+            self.assertTrue(ffmpeg_ads.renderizar_ad_video(mudo, solo))
+            self.assertTrue(main_orchestrator._locucion_sobre_video(solo, voz, salida))
+            duracion = main_orchestrator._duracion_segundos(salida)
+            self.assertGreater(duracion, 1.5)
+            self.assertTrue(ffmpeg_ads.tiene_audio(salida))
+            mezclado = main_orchestrator._mezclar_audio_original(voz, cama, mezcla)
+            self.assertTrue(mezclado)
+            duracion_mix = main_orchestrator._duracion_segundos(mezcla)
+            self.assertLess(duracion_mix, 1.2)
+        finally:
+            shutil.rmtree(directorio, ignore_errors=True)
+
+
 class PexelsDownloadTests(unittest.TestCase):
     def test_null_search_term_becomes_news(self):
         import background_fetcher
